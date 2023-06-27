@@ -1,38 +1,10 @@
 import os
 import ruamel.yaml
+from actions import configure_ssh, setup_gcloud, setup_go
+from helpers import fix_path, image_map, replace_parameters
 
 ruamel.yaml.representer.RoundTripRepresenter.ignore_aliases = lambda x, y: True
 from ruamel.yaml import YAML
-import re
-
-
-def replace_parameters(string, parameters) -> str:
-    if "<<" not in string:
-        return string
-
-    def replacer(m: re.Match):
-        ident = m.group(1).strip().split(".")
-        if ident[0] == "pipeline":
-            return parameters["pipeline"][ident[-1]]
-        return parameters[ident[-1]]
-
-    return re.sub(r"<<(.*)>>", replacer, string)
-
-
-def fix_path(path: str) -> str:
-    return path.replace("~", "..")
-
-
-def image_map(image: str) -> str:
-    repo, tag = image.split(":")
-    match repo:
-        case "cimg/go":
-            return "golang:" + tag
-        case _ if "cimg/" in repo:
-            return repo.split("/")[1] + ":" + tag
-        case _:
-            # print(f"warn: {repo}:{tag}")
-            return image
 
 
 class Converter:
@@ -45,6 +17,8 @@ class Converter:
         self.cci_executors = self.cci_pipeline["executors"]
         self.ssh_key = None
         self.runs_on = "ubuntu-latest"
+        self.action_map = {}
+        self.container_setup_steps = {}
 
     @staticmethod
     def load(fh):
@@ -81,8 +55,10 @@ class Converter:
 
     def convert_workflow(self, wf_name, workflow):
         parameters = {
-            key: value.get("default", "")
-            for key, value in self.cci_pipeline["parameters"].items()
+            "pipeline": {
+                key: value.get("default", "")
+                for key, value in self.cci_pipeline["parameters"].items()
+            }
         }
 
         gh_jobs = {}
@@ -110,30 +86,29 @@ class Converter:
             "name": name,
             "runs-on": self.runs_on,
         }
-        self.expand_template(gh_job, template_name, parameters, cci_job)
-        if executor := self.cci_job_templates[template_name].get("executor"):
-            self.set_executor(gh_job, executor, parameters)
+        self.expand_template(gh_job, template_name, dict(**parameters, **cci_job))
+        # if executor := self.cci_job_templates[template_name].get("executor"):
+        #     # self.set_executor(gh_job, executor, parameters)
+        #     self.setup_job()
         if requires := cci_job.get("requires"):
             gh_job["needs"] = requires
         return name, gh_job
 
-    def set_executor(self, gh_job, executor_name, pipeline_parameters):
+    def set_executor(self, gh_job, executor_name, parameters):
         if containers := self.cci_executors[executor_name].get("docker"):
             main = containers[0]
             gh_job["container"] = {
-                "image": image_map(
-                    replace_parameters(main["image"], {"pipeline": pipeline_parameters})
-                )
+                "image": image_map(replace_parameters(main["image"], parameters))
             }
             if env := main.get("environment"):
-                gh_job["env"] = env
+                gh_job["env"] = {
+                    k: replace_parameters(v, parameters) for k, v in env.items()
+                }
             if containers[1:]:
                 gh_job["services"] = {
                     container["name"]: {
                         "image": image_map(
-                            replace_parameters(
-                                container["image"], {"pipeline": pipeline_parameters}
-                            )
+                            replace_parameters(container["image"], parameters)
                         ),
                         "env": container.get("environment", {}),
                     }
@@ -145,35 +120,59 @@ class Converter:
             if workdir != "~/tetrate":
                 gh_job["defaults"] = {"run": {"working-directory": fix_path(workdir)}}
 
-    def expand_template(
-        self, gh_job, template_name, workflow_parameters, job_parameters
-    ):
+    def _container_setup(self, executor, parameters):
+        if containers := self.cci_executors[executor].get("docker"):
+            main = containers[0]
+            image = replace_parameters(main["image"], parameters)
+            repo, tag = image.split(":")
+            if repo in self.container_setup_steps:
+                return self.container_setup_steps[repo](tag)
+            # todo: service containers
+        return []
+
+    def expand_template(self, gh_job, template_name, parameters):
         # steps = ssh_actions.copy()
-        steps = []
         template = self.cci_job_templates[template_name]
         if env := template.get("environment"):
-            gh_job["env"] = env
+            gh_job["env"] = {
+                k: replace_parameters(v, parameters) for k, v in env.items()
+            }
+        steps = [{"uses": "actions/checkout@v3"}] + self.ssh_action()
+        if executor := self.cci_job_templates[template_name].get("executor"):
+            steps += self._container_setup(executor, parameters)
         for step in template["steps"]:
-            steps += self.expand_step(step, workflow_parameters, job_parameters, {})
+            steps += self.expand_step(step, parameters)
         gh_job["steps"] = steps
 
-    def expand_step(
+    def expand_step(self, step, parameters, conditional=None):
+        steps = self._expand_step(step, parameters, conditional)
+        return [
+            {k: replace_parameters(v, parameters) for k, v in step.items()}
+            for step in steps
+        ]
+
+    def _expand_step(
         self,
         step,
-        workflow_parameters=None,
-        job_parameters=None,
-        parent_step_parameters=None,
-        conditional=None,
+        parameters,
+        conditional,
     ):
         if type(step) == str:
             match step:
+                case _ if step in self.action_map:
+                    a = self.action_map[step]
+                    if callable(a):
+                        return a(step, parameters)
+                    else:
+                        return a
                 case "early-terminate":
                     return [
                         {
                             "name": "Early terminate",
-                            "run": "gh run cancel ${{ github.run_id }} && gh run watch ${{ github.run_id }}",
-                            "shell": "sh",
-                            "env": {"GITHUB_TOKEN": "${{ secrets.GITHUB_TOKEN }}"},
+                            "run": "echo This would terminate the job early if it worked"
+                            # "run": "gh run cancel ${{ github.run_id }} && gh run watch ${{ github.run_id }}",
+                            # "shell": "sh",
+                            # "env": {"GITHUB_TOKEN": "${{ secrets.GITHUB_TOKEN }}"},
                         }
                     ]
                 case _ if "/" in step:
@@ -181,13 +180,19 @@ class Converter:
                 case _ if step in self.cci_commands:
                     return [{"uses": f"./.github/actions/{step}"}]
                 case "checkout":
-                    return [{"uses": "actions/checkout@v3"}] + self.ssh_action()
+                    # return [{"run": "echo checkout here", "shell": "sh"}]
+                    return []
                 case _:
-                    print(f"?? {step}")
+                    print(f"unhandled step '{step}'")
                     return []
 
         step_type = list(step.keys())[0]
         match step_type:
+            case _ if step_type in self.action_map:
+                a = self.action_map[step_type]
+                if callable(a):
+                    return a(step[step_type], parameters)
+                return a
             case "when":
                 # print(f"?? {step_type}")
                 if conditional:
@@ -197,9 +202,7 @@ class Converter:
                     for s in step[step_type]["steps"]
                     for x in self.expand_step(
                         s,
-                        workflow_parameters,
-                        job_parameters,
-                        parent_step_parameters,
+                        parameters,
                         conditional=step[step_type]["condition"],
                     )
                 ]
@@ -215,6 +218,8 @@ class Converter:
                     run["name"] = name
                 if env := step["run"].get("environment"):
                     run["env"] = env
+                if "$BASH_ENV" in step["run"]["command"]:
+                    run["env"] = dict(**run.get("env", {}), BASH_ENV="./bash_env")
                 return [run]
             case _ if "/" in step_type:
                 return [{"uses": step_type, "with": step[step_type]}]
@@ -259,9 +264,13 @@ class Converter:
             case "setup_remote_docker":
                 return [
                     {
-                        "uses": "circle_ci_magic/setup_remote_docker",
-                        "with": step[step_type],
+                        "run": f"echo setup remote docker here. {step[step_type]['version']}",
+                        "shell": "bash",
                     }
+                    # {
+                    #     "uses": "circle_ci_magic/setup_remote_docker",
+                    #     "with": step[step_type],
+                    # }
                 ]
             case _ if step_type in self.cci_commands:
                 return [
@@ -279,14 +288,22 @@ class Converter:
         command_steps = command["steps"]
         action = {
             "name": command_name,
-            "description": command.get("desciption", ""),
-            "runs": {
-                "using": "composite",
-                "steps": [s for step in command_steps for s in self.expand_step(step)],
-            },
+            "description": command.get("desciption", command_name),
         }
+        parameters = {}
         if params := command.get("parameters"):
-            action["inputs"] = params
+            action["inputs"] = {
+                n: {k: v for k, v in p.items() if k != "type"}
+                for n, p in params.items()
+            }
+            parameters = {k: f"${{{{ inputs.{k} }}}}" for k in params}
+        action["runs"] = {
+            "using": "composite",
+            "steps": [
+                s for step in command_steps for s in self.expand_step(step, parameters)
+            ],
+        }
+
         action_dir = os.path.join(github_directory, "actions", command_name)
         os.makedirs(action_dir, exist_ok=True)
         with open(os.path.join(action_dir, "action.yaml"), "w") as fh:
@@ -308,16 +325,7 @@ class Converter:
         return gh_workflow
 
     def ssh_action(self):
-        return (
-            [
-                {
-                    "uses": "./.github/actions/configure-ssh",
-                    "with": {"ssh-private-key": f"${{{{ secrets.{self.ssh_key} }}}}"},
-                },
-            ]
-            if self.ssh_key
-            else []
-        )
+        return configure_ssh(self.ssh_key) if self.ssh_key else []
 
 
 if __name__ == "__main__":
