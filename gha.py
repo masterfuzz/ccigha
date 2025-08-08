@@ -47,6 +47,10 @@ class Step:
         }
 
 
+# def env(name):
+#     return f"${{{{ env.{name} }}}}"
+
+
 @dataclass
 class Job:
     name: str
@@ -77,6 +81,7 @@ class Workflow:
     on: Trigger
     jobs: list[Job]
     permissions: Permissions | None = None
+    env: dict[str, str] | None = None
 
     def render(self):
         workflow = {
@@ -87,6 +92,11 @@ class Workflow:
 
         if self.permissions:
             workflow["permissions"] = self.permissions.render()
+        if self.env:
+            if type(self.env) == dict:
+                workflow["env"] = self.env
+            else:
+                workflow["env"] = self.env._defaults
         return workflow
 
     def write(self, fname):
@@ -100,20 +110,25 @@ def var(description, default=None):
     return {"description": description, "required": True}
 
 
-def uses(name, _id=None, **args):
+def uses(_uses, _id=None, **args):
     if args:
-        s = Step(uses=name, **{"with": args})
+        s = Step(uses=_uses, **{"with": args})
     else:
-        s = Step(uses=name)
+        s = Step(uses=_uses)
     if _id:
         s.kwargs["id"] = _id
     return s
 
 
-def run(command, _id=None, shell="bash"):
+def run(command, _id=None, shell="bash", env=None, name=None):
+    r = {"run": command, "shell": shell}
     if _id:
-        return {"run": command, "id": _id, "shell": shell}
-    return {"run": command, "shell": shell}
+        r["id"] = _id
+    if env:
+        r["env"] = env
+    if name:
+        r["name"] = name
+    return r
 
 
 def secret(key):
@@ -152,13 +167,17 @@ def action(step_func):
                 action["inputs"][param.name] = var(docs[param.name])
 
         def wrap(*args, **kwargs):
-            if len(args) + len(kwargs) != len(sig.parameters):
-                raise ValueError("not enough arguments")
+            # if len(args) + len(kwargs) != len(sig.parameters):
+            #     raise ValueError(f"")
             _with = {
                 p.name: args[i] if i < len(args) else p.default
                 for i, p in enumerate(sig.parameters.values())
             }
             _with.update(kwargs)
+            for k, v in _with.items():
+                if v == inspect._empty:
+                    raise ValueError(f"Missing required input {k}")
+            _with = {k: v for k, v in _with.items() if k in sig.parameters}
 
             return {"uses": f"./.github/actions/{step_func.__name__}", "with": _with}
 
@@ -179,3 +198,24 @@ def write_actions(path):
         ]
         with open(os.path.join(path, "actions", name, "action.yaml"), "w") as fh:
             YAML().dump(steps, fh)
+
+
+def milestone(name: str, *jobs: list[Job]) -> list[Job]:
+    return [
+        *jobs,
+        Job(
+            name,
+            steps=[run(f"echo milestone {name} reached!")],
+            needs=[j.name for j in jobs],
+        ),
+    ]
+
+
+def env(cls):
+    cls._defaults = {}
+    for k in dir(cls):
+        if k.startswith("_"):
+            continue
+        cls._defaults[k] = getattr(cls, k)
+        setattr(cls, k, f"${{{{ env.{k} }}}}")
+    return cls
